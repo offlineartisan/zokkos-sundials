@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Upstream SUNDIALS v7.9.0 (312fc0f) oracle generator matching
-// include/nvector/nvector_kokkos.hpp:
-//   1. N_VWSqrSumLocal_Kokkos + N_VWrmsNorm_Kokkos (lines 107-125, 463-468)
-//   2. N_VMinQuotient_Kokkos (lines 392-422)
-//   3. N_VConstrMask_Kokkos (lines 214-239)
+// include/nvector/nvector_kokkos.hpp & src/nvector/serial/nvector_serial.c:
+//   1. N_VWSqrSumLocal + N_VWrmsNorm
+//   2. N_VWSqrSumLocal + N_VWL2Norm
+//   3. N_VMaxNorm
+//   4. N_VMinQuotient
+//   5. N_VConstrMask
 //
 // Compile & run (pinned CPU 0):
 //   g++ -O3 -std=c++20 -march=znver4 -fno-fast-math -ffp-contract=off \
-//       oracle/gen_oracle.cpp -o oracle/gen_oracle
-//   (cd oracle && taskset -c 0 ./gen_oracle)
-//   rm -f oracle/gen_oracle
+//       oracle/gen_oracle.cpp -o build/gen_oracle
+//   (cd oracle && taskset -c 0 ../build/gen_oracle)
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +34,26 @@ double sundials_wrms_norm_f64(const double* x, const double* w, size_t n) {
     sum += (x[i] * w[i] * x[i] * w[i]);
   }
   return (n > 0) ? std::sqrt(sum / static_cast<double>(n)) : 0.0;
+}
+
+// Upstream exact formula: include/nvector/nvector_kokkos.hpp lines 457-460
+__attribute__((noinline))
+double sundials_wl2_norm_f64(const double* x, const double* w, size_t n) {
+  double sum = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    sum += (x[i] * w[i] * x[i] * w[i]);
+  }
+  return std::sqrt(sum);
+}
+
+// Upstream exact formula: include/nvector/nvector_kokkos.hpp lines 354-370 & nvector_serial.c:622-639
+__attribute__((noinline))
+double sundials_max_norm_f64(const double* x, size_t n) {
+  double best = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    if (std::abs(x[i]) > best) best = std::abs(x[i]);
+  }
+  return best;
 }
 
 // Upstream exact formula: include/nvector/nvector_kokkos.hpp lines 392-422
@@ -119,6 +140,7 @@ int main() {
   std::vector<double> wrms_x(N), wrms_w(N);
   std::vector<double> mq_num(N), mq_denom(N);
   std::vector<double> cm_c(N), cm_x(N), cm_m(N, 0.0);
+  std::vector<double> maxnorm_x(N);
 
   uint64_t s = 0x51a7d1a15790c0deull;
   auto next_u64 = [&]() {
@@ -132,7 +154,7 @@ int main() {
     return static_cast<double>(next_u64() & 0x001fffffffffffffull) * (1.0 / 9007199254740992.0);
   };
 
-  // 1. wrms_norm_f64 inputs: mixed-sign errors + strictly positive weights w[i] > 0.
+  // 1. wrms_norm_f64 & wl2_norm_f64 inputs: mixed-sign errors + strictly positive weights w[i] > 0.
   for (size_t i = 0; i < N; ++i) {
     wrms_x[i] = (rf() - 0.5) * 6.0 + std::sin(static_cast<double>(i) * 0.017) * 1.25;
     wrms_w[i] = 0.05 + 3.5 * rf();
@@ -171,8 +193,21 @@ int main() {
     }
   }
 
+  // 4. max_norm_f64 inputs (appended AFTER existing 3 inputs to keep prior SHA-256 digests unchanged).
+  for (size_t i = 0; i < N; ++i) {
+    if ((i & 63u) == 7u) {
+      maxnorm_x[i] = -0.0;
+    } else {
+      maxnorm_x[i] = (rf() - 0.5) * 40.0;
+    }
+  }
+  constexpr size_t kMaxIdx = 51731;
+  maxnorm_x[kMaxIdx] = -42.75;  // unique negative peak -> max_norm = 42.75
+
   // Reference evaluation
   const double ref_wrms = sundials_wrms_norm_f64(wrms_x.data(), wrms_w.data(), N);
+  const double ref_wl2 = sundials_wl2_norm_f64(wrms_x.data(), wrms_w.data(), N);
+  const double ref_maxnorm = sundials_max_norm_f64(maxnorm_x.data(), N);
   const double ref_mq = sundials_min_quotient_f64(mq_num.data(), mq_denom.data(), N);
   const uint32_t ref_cm_ok = sundials_constr_mask_f64(cm_c.data(), cm_x.data(), cm_m.data(), N);
 
@@ -181,19 +216,30 @@ int main() {
     if (v != 0.0) ++cm_violations;
   }
 
-  // Sanity check that the injected minimum was indeed selected
   if (ref_mq != -149.0) {
     std::fprintf(stderr, "ERROR: expected unique min quotient -149.0, got %.17g\n", ref_mq);
+    return 1;
+  }
+  if (ref_maxnorm != 42.75) {
+    std::fprintf(stderr, "ERROR: expected unique max norm 42.75, got %.17g\n", ref_maxnorm);
     return 1;
   }
 
   // Pinned CPU-0 25-round benchmarks (volatile sinks prevent DCE of pure scalar returns)
   volatile double sink_wrms = 0.0;
+  volatile double sink_wl2 = 0.0;
+  volatile double sink_maxnorm = 0.0;
   volatile double sink_mq = 0.0;
   volatile uint32_t sink_cm = 0u;
 
   const double ns_wrms = bench_median_ns([&]() {
     sink_wrms = sundials_wrms_norm_f64(wrms_x.data(), wrms_w.data(), N);
+  }, N, 25);
+  const double ns_wl2 = bench_median_ns([&]() {
+    sink_wl2 = sundials_wl2_norm_f64(wrms_x.data(), wrms_w.data(), N);
+  }, N, 25);
+  const double ns_maxnorm = bench_median_ns([&]() {
+    sink_maxnorm = sundials_max_norm_f64(maxnorm_x.data(), N);
   }, N, 25);
   const double ns_mq = bench_median_ns([&]() {
     sink_mq = sundials_min_quotient_f64(mq_num.data(), mq_denom.data(), N);
@@ -203,6 +249,8 @@ int main() {
   }, N, 25);
 
   if (f64_bits(sink_wrms) != f64_bits(ref_wrms) ||
+      f64_bits(sink_wl2) != f64_bits(ref_wl2) ||
+      f64_bits(sink_maxnorm) != f64_bits(ref_maxnorm) ||
       f64_bits(sink_mq) != f64_bits(ref_mq) ||
       sink_cm != ref_cm_ok) {
     std::fprintf(stderr, "ERROR: benchmark sink mismatch!\n");
@@ -213,6 +261,10 @@ int main() {
   dump_bin("in_wrms_x.bin", wrms_x);
   dump_bin("in_wrms_w.bin", wrms_w);
   dump_scalar("ref_wrms_norm.bin", ref_wrms);
+  dump_scalar("ref_wl2_norm.bin", ref_wl2);
+
+  dump_bin("in_maxnorm_x.bin", maxnorm_x);
+  dump_scalar("ref_max_norm.bin", ref_maxnorm);
 
   dump_bin("in_mq_num.bin", mq_num);
   dump_bin("in_mq_denom.bin", mq_denom);
@@ -228,6 +280,14 @@ int main() {
               ns_wrms, ref_wrms,
               static_cast<unsigned long long>(f64_bits(ref_wrms)),
               static_cast<unsigned long long>(fnv1a(&ref_wrms, sizeof(ref_wrms))));
+  std::printf("  wl2_norm_f64    : %.4f ns/elem  val=%.17g (0x%016llx)  fnv_ref=%016llx\n",
+              ns_wl2, ref_wl2,
+              static_cast<unsigned long long>(f64_bits(ref_wl2)),
+              static_cast<unsigned long long>(fnv1a(&ref_wl2, sizeof(ref_wl2))));
+  std::printf("  max_norm_f64    : %.4f ns/elem  val=%.17g (0x%016llx)  fnv_ref=%016llx\n",
+              ns_maxnorm, ref_maxnorm,
+              static_cast<unsigned long long>(f64_bits(ref_maxnorm)),
+              static_cast<unsigned long long>(fnv1a(&ref_maxnorm, sizeof(ref_maxnorm))));
   std::printf("  min_quotient_f64: %.4f ns/elem  val=%.17g (0x%016llx)  zeros=%zu (%.2f%%)  fnv_ref=%016llx\n",
               ns_mq, ref_mq,
               static_cast<unsigned long long>(f64_bits(ref_mq)),
@@ -237,9 +297,10 @@ int main() {
               ns_cm, ref_cm_ok, cm_violations,
               static_cast<unsigned long long>(fnv1a(cm_m.data(), cm_m.size() * sizeof(double))),
               static_cast<unsigned long long>(fnv1a(&ref_cm_ok, sizeof(ref_cm_ok))));
-  std::printf("  input hashes    : wrms_x=%016llx wrms_w=%016llx mq_num=%016llx mq_denom=%016llx cm_c=%016llx cm_x=%016llx\n",
+  std::printf("  input hashes    : wrms_x=%016llx wrms_w=%016llx maxnorm_x=%016llx mq_num=%016llx mq_denom=%016llx cm_c=%016llx cm_x=%016llx\n",
               static_cast<unsigned long long>(fnv1a(wrms_x.data(), wrms_x.size() * sizeof(double))),
               static_cast<unsigned long long>(fnv1a(wrms_w.data(), wrms_w.size() * sizeof(double))),
+              static_cast<unsigned long long>(fnv1a(maxnorm_x.data(), maxnorm_x.size() * sizeof(double))),
               static_cast<unsigned long long>(fnv1a(mq_num.data(), mq_num.size() * sizeof(double))),
               static_cast<unsigned long long>(fnv1a(mq_denom.data(), mq_denom.size() * sizeof(double))),
               static_cast<unsigned long long>(fnv1a(cm_c.data(), cm_c.size() * sizeof(double))),

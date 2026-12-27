@@ -2,7 +2,7 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! C ABI bridge for 0-axiom formally proved SUNDIALS Kokkos NVector kernels (`//sundials_kernels:sundials_kernels`).
+//! C ABI bridge for 0-axiom formally proved SUNDIALS NVector kernels (`//sundials_kernels:sundials_kernels`).
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sundials_rattle_wrms_norm_f64_base(x: &[f64], w: &[f64]) -> f64
@@ -16,6 +16,30 @@ pub extern "C" fn sundials_rattle_wrms_norm_f64_opt(x: &[f64], w: &[f64]) -> f64
     requires { length w.now ≡ length x.now }
 {
     sundials_kernels::wrms_norm_f64_opt(x, w)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sundials_rattle_wl2_norm_f64_base(x: &[f64], w: &[f64]) -> f64
+    requires { length w.now ≡ length x.now }
+{
+    sundials_kernels::wl2_norm_f64_base(x, w)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sundials_rattle_wl2_norm_f64_opt(x: &[f64], w: &[f64]) -> f64
+    requires { length w.now ≡ length x.now }
+{
+    sundials_kernels::wl2_norm_f64_opt(x, w)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sundials_rattle_max_norm_f64_base(x: &[f64]) -> f64 {
+    sundials_kernels::max_norm_f64_base(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sundials_rattle_max_norm_f64_opt(x: &[f64]) -> f64 {
+    sundials_kernels::max_norm_f64_opt(x)
 }
 
 #[unsafe(no_mangle)]

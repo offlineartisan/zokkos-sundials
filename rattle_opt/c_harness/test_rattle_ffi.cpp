@@ -133,6 +133,10 @@ int main(int argc, char** argv) {
   const auto wrms_x = load_bin<double>(oracle_dir + "/in_wrms_x.bin");
   const auto wrms_w = load_bin<double>(oracle_dir + "/in_wrms_w.bin");
   const auto ref_wrms_vec = load_bin<double>(oracle_dir + "/ref_wrms_norm.bin");
+  const auto ref_wl2_vec = load_bin<double>(oracle_dir + "/ref_wl2_norm.bin");
+
+  const auto maxnorm_x = load_bin<double>(oracle_dir + "/in_maxnorm_x.bin");
+  const auto ref_maxnorm_vec = load_bin<double>(oracle_dir + "/ref_max_norm.bin");
 
   const auto mq_num = load_bin<double>(oracle_dir + "/in_mq_num.bin");
   const auto mq_denom = load_bin<double>(oracle_dir + "/in_mq_denom.bin");
@@ -146,6 +150,9 @@ int main(int argc, char** argv) {
   const size_t N = wrms_x.size();
   require_size("in_wrms_w.bin", wrms_w.size(), N);
   require_size("ref_wrms_norm.bin", ref_wrms_vec.size(), 1);
+  require_size("ref_wl2_norm.bin", ref_wl2_vec.size(), 1);
+  require_size("in_maxnorm_x.bin", maxnorm_x.size(), N);
+  require_size("ref_max_norm.bin", ref_maxnorm_vec.size(), 1);
   require_size("in_mq_num.bin", mq_num.size(), N);
   require_size("in_mq_denom.bin", mq_denom.size(), N);
   require_size("ref_min_quotient.bin", ref_mq_vec.size(), 1);
@@ -155,6 +162,8 @@ int main(int argc, char** argv) {
   require_size("ref_cm_ok.bin", ref_cm_ok_vec.size(), 1);
 
   const double ref_wrms = ref_wrms_vec[0];
+  const double ref_wl2 = ref_wl2_vec[0];
+  const double ref_maxnorm = ref_maxnorm_vec[0];
   const double ref_mq = ref_mq_vec[0];
   const uint32_t ref_cm_ok = ref_cm_ok_vec[0];
 
@@ -177,7 +186,39 @@ int main(int argc, char** argv) {
               f64_bits(o_wrms) == f64_bits(ref_wrms) ? 1 : 0);
   if (!wrms_ok) ++fails;
 
-  // 2. min_quotient_f64 (0 ULP exact + all-zero denom sentinel DBL_MAX)
+  // 2. wl2_norm_f64 (rel < 1e-13 vs sequential oracle)
+  const double b_wl2 = sundials_rattle_wl2_norm_f64_base(wrms_x.data(), N, wrms_w.data(), N);
+  const double o_wl2 = sundials_rattle_wl2_norm_f64_opt(wrms_x.data(), N, wrms_w.data(), N);
+  const double wl2_rel_b = rel_err(b_wl2, ref_wl2);
+  const double wl2_rel_o = rel_err(o_wl2, ref_wl2);
+  const double wl2_rel_bo = rel_err(o_wl2, b_wl2);
+  const bool wl2_ok = std::isfinite(b_wl2) && std::isfinite(o_wl2) &&
+                      wl2_rel_b < kWrmsRelTol && wl2_rel_o < kWrmsRelTol &&
+                      wl2_rel_bo < kWrmsRelTol;
+  std::printf("PARITY %-24s : %s (rel: base=%.3e opt=%.3e b_vs_o=%.3e; bit_eq_ref: base=%d opt=%d)\n",
+              "wl2_norm_f64", wl2_ok ? "PASS" : "FAIL",
+              wl2_rel_b, wl2_rel_o, wl2_rel_bo,
+              f64_bits(b_wl2) == f64_bits(ref_wl2) ? 1 : 0,
+              f64_bits(o_wl2) == f64_bits(ref_wl2) ? 1 : 0);
+  if (!wl2_ok) ++fails;
+
+  // 3. max_norm_f64 (Regime B exact 0 ULP + -0.0 -> +0.0 + empty vector)
+  const double b_mn = sundials_rattle_max_norm_f64_base(maxnorm_x.data(), N);
+  const double o_mn = sundials_rattle_max_norm_f64_opt(maxnorm_x.data(), N);
+  const bool mn_b_eq = (f64_bits(b_mn) == f64_bits(ref_maxnorm));
+  const bool mn_o_eq = (f64_bits(o_mn) == f64_bits(ref_maxnorm));
+  std::vector<double> neg_zeros(1027, -0.0);
+  const double b_mn_z = sundials_rattle_max_norm_f64_base(neg_zeros.data(), neg_zeros.size());
+  const double o_mn_z = sundials_rattle_max_norm_f64_opt(neg_zeros.data(), neg_zeros.size());
+  const bool mn_z_ok = (f64_bits(b_mn_z) == 0ull && f64_bits(o_mn_z) == 0ull);
+  const bool mn_ok = mn_b_eq && mn_o_eq && mn_z_ok;
+  std::printf("PARITY %-24s : %s (bits_eq_ref: base=%d opt=%d; neg_zero_to_pos_zero: %s)\n",
+              "max_norm_f64", mn_ok ? "PASS" : "FAIL",
+              mn_b_eq ? 1 : 0, mn_o_eq ? 1 : 0,
+              mn_z_ok ? "ok" : "MISMATCH");
+  if (!mn_ok) ++fails;
+
+  // 4. min_quotient_f64 (0 ULP exact + all-zero denom sentinel DBL_MAX)
   constexpr uint64_t kDblMaxBits = 0x7fefffffffffffffull;
   const double b_mq = sundials_rattle_min_quotient_f64_base(mq_num.data(), N, mq_denom.data(), N);
   const double o_mq = sundials_rattle_min_quotient_f64_opt(mq_num.data(), N, mq_denom.data(), N);
@@ -201,7 +242,7 @@ int main(int argc, char** argv) {
               mq_zero_ok ? "ok" : "MISMATCH");
   if (!mq_ok) ++fails;
 
-  // 3. constr_mask_f64 (0 bit diff on m[] + exact all_ok on mixed & all-pass vectors)
+  // 5. constr_mask_f64 (0 bit diff on m[] + exact all_ok on mixed & all-pass vectors)
   std::vector<double> b_cm_m(N, 0.0), o_cm_m(N, 0.0);
   const uint32_t b_cm_ok =
       sundials_rattle_constr_mask_f64_base(cm_c.data(), N, cm_x.data(), N, b_cm_m.data(), N);
@@ -264,6 +305,22 @@ int main(int argc, char** argv) {
          }, N, 5, rounds),
          bench_median_ns_per_elem([&]() {
            sink_d = sundials_rattle_wrms_norm_f64_opt(wrms_x.data(), N, wrms_w.data(), N);
+         }, N, 5, rounds));
+
+  report("wl2_norm_f64", N,
+         bench_median_ns_per_elem([&]() {
+           sink_d = sundials_rattle_wl2_norm_f64_base(wrms_x.data(), N, wrms_w.data(), N);
+         }, N, 5, rounds),
+         bench_median_ns_per_elem([&]() {
+           sink_d = sundials_rattle_wl2_norm_f64_opt(wrms_x.data(), N, wrms_w.data(), N);
+         }, N, 5, rounds));
+
+  report("max_norm_f64", N,
+         bench_median_ns_per_elem([&]() {
+           sink_d = sundials_rattle_max_norm_f64_base(maxnorm_x.data(), N);
+         }, N, 5, rounds),
+         bench_median_ns_per_elem([&]() {
+           sink_d = sundials_rattle_max_norm_f64_opt(maxnorm_x.data(), N);
          }, N, 5, rounds));
 
   report("min_quotient_f64", N,

@@ -3,17 +3,20 @@
 #![total]
 
 //! Formally proved (`#![total]`, `proved = True`, 0 axioms, safe-only Rattle) scalar (`base`)
-//! and AVX2 `f64x4` SIMD (`opt`) kernels for SUNDIALS v7.9.0 Kokkos NVector:
-//! 1. `wrms_norm_f64_{base,opt}`: Weighted RMS norm (`N_VWSqrSumLocal_Kokkos` + `N_VWrmsNorm_Kokkos`)
-//! 2. `min_quotient_f64_{base,opt}`: Minimum quotient (`N_VMinQuotient_Kokkos`)
-//! 3. `constr_mask_f64_{base,opt}`: Constraint mask (`N_VConstrMask_Kokkos`)
+//! and AVX2 `f64x4` SIMD (`opt`) kernels for SUNDIALS v7.9.0 NVector:
+//! 1. `wrms_norm_f64_{base,opt}`: Weighted RMS norm (`N_VWSqrSumLocal` + `N_VWrmsNorm`)
+//! 2. `wl2_norm_f64_{base,opt}`: Weighted L2 norm (`N_VWSqrSumLocal` + `N_VWL2Norm`)
+//! 3. `max_norm_f64_{base,opt}`: Infinity / Max norm (`N_VMaxNorm`, exact `opt ≡ base` via `dsp_core::FloatMinMax`)
+//! 4. `min_quotient_f64_{base,opt}`: Minimum quotient (`N_VMinQuotient`, 4x unrolled `+inf` sentinel)
+//! 5. `constr_mask_f64_{base,opt}`: Constraint mask (`N_VConstrMask`, 4x unrolled exact `opt ≡ base`)
 
 use core::simd::prelude::*;
 use dsp_core::{
-    add64, div64, fir_mac_fma64, fir_mac_fma_f64x4, load_f64x4, mul64, sqrt64_total, store_f64x4,
+    add64, div64, fir_mac_fma64, fir_mac_fma_f64x4, hsum4_f64x4, load_f64x4, mul64, sqrt64_total,
+    store_f64x4,
 };
 
-ghost { from RattleIeee.Arithmetic use add, mul };
+ghost { from RattleIeee.Arithmetic use mul };
 ghost { from RattleIeee.Convert use of_int };
 ghost { from RattleIeee.Float use binary64, canonicalize };
 ghost { from RattleIntegers.Integer use pos };
@@ -21,9 +24,9 @@ ghost { from native.List use get_or };
 ghost { from std.Bool use false, ◌||◌ };
 
 // ============================================================================
-// Safe-only, zero-bounds-check `f64x4` SIMD helpers
-// (`load_f64x4`, `store_f64x4`, `sqrt64_total`, `fir_mac_fma64`, `fir_mac_fma_f64x4`
-//  are reused directly from `@rattle_dsp_proofs//dsp_core`.)
+// Safe-only, zero-bounds-check domain `f64x4` SIMD helpers
+// (`load_f64x4`, `store_f64x4`, `hsum4_f64x4`, `sqrt64_total`, `fir_mac_fma64`,
+//  `fir_mac_fma_f64x4` are reused directly from `@rattle_dsp_proofs//dsp_core`.)
 // ============================================================================
 
 #[inline(always)]
@@ -34,43 +37,70 @@ fn usize_to_f64_total(n: usize) -> f64
 }
 
 #[inline(always)]
-fn splat_f64x4(v: f64) -> f64x4
-    ensures { (l : ℕ) → l < 4 → specs.lane_f64 result l ≡ v }
-{
-    f64x4::splat(v)
-}
-
-#[inline(always)]
-fn add_f64x4(a: f64x4, b: f64x4) -> f64x4
+fn wrms_step_f64x4(acc: f64x4, vx: f64x4, vw: f64x4) -> f64x4
     ensures {
         (l : ℕ) → l < 4 →
-            specs.clane_f64 result l ≡ add binary64 (specs.lane_f64 a l) (specs.lane_f64 b l)
+            specs.clane_f64 result l
+            ≡ specs.fir_mac_fma64
+                (specs.clane_f64 acc l)
+                (mul binary64 (specs.lane_f64 vx l) (specs.lane_f64 vw l))
+                (mul binary64 (specs.lane_f64 vx l) (specs.lane_f64 vw l))
     }
 {
-    a + b
+    let t = vx * vw;
+    fir_mac_fma_f64x4(acc, t, t)
 }
 
 #[inline(always)]
-fn mul_f64x4(a: f64x4, b: f64x4) -> f64x4
+fn wrms_combine4_f64x4(v0: f64x4, v1: f64x4, v2: f64x4, v3: f64x4) -> f64x4
     ensures {
         (l : ℕ) → l < 4 →
-            specs.clane_f64 result l ≡ mul binary64 (specs.lane_f64 a l) (specs.lane_f64 b l)
+            specs.clane_f64 result l
+            ≡ specs.hsum4_f64
+                (specs.clane_f64 v0 l)
+                (specs.clane_f64 v1 l)
+                (specs.clane_f64 v2 l)
+                (specs.clane_f64 v3 l)
     }
 {
-    a * b
+    (v0 + v1) + (v2 + v3)
 }
 
 #[inline(always)]
-fn hsum_f64x4(v: f64x4) -> f64
+fn absmax_step_f64x4(acc: f64x4, vx: f64x4) -> f64x4
     ensures {
-        canonicalize result
-        ≡ add binary64
-            (add binary64 (specs.lane_f64 v 0) (specs.lane_f64 v 1))
-            (add binary64 (specs.lane_f64 v 2) (specs.lane_f64 v 3))
+        (l : ℕ) → l < 4 →
+            specs.lane_f64 result l
+            ≡ specs.absmax_step (specs.lane_f64 acc l) (specs.lane_f64 vx l)
     }
+{
+    let ax = vx.abs();
+    acc.simd_lt(ax).select(ax, acc)
+}
+
+#[inline(always)]
+fn max_pair_f64x4(a: f64x4, b: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.lane_f64 result l
+            ≡ specs.aabb_max_spec (specs.lane_f64 a l) (specs.lane_f64 b l)
+    }
+{
+    a.simd_lt(b).select(b, a)
+}
+
+#[inline(always)]
+fn hmax_f64x4(v: f64x4) -> f64
+    ensures { result ≡ specs.hmax4_f64 v }
 {
     let a = v.to_array();
-    add64(add64(a[0], a[1]), add64(a[2], a[3]))
+    let a0 = a[0];
+    let a1 = a[1];
+    let a2 = a[2];
+    let a3 = a[3];
+    let m01 = if a0 < a1 { a1 } else { a0 };
+    let m23 = if a2 < a3 { a3 } else { a2 };
+    if m01 < m23 { m23 } else { m01 }
 }
 
 #[inline(always)]
@@ -91,10 +121,12 @@ fn min_quot_step_f64x4(
     vd: f64x4,
     vzero: f64x4,
     vone: f64x4,
+    vinf: f64x4,
 ) -> f64x4
     requires {
         ((l : ℕ) → l < 4 → specs.lane_f64 vzero l ≡ specs.zero64)
-        × ((l : ℕ) → l < 4 → specs.lane_f64 vone l ≡ specs.sd_f64_one)
+        × ((l : ℕ) → l < 4 → specs.lane_f64 vone l ≡ specs.one64)
+        × ((l : ℕ) → l < 4 → specs.lane_f64 vinf l ≡ specs.sd_pos_inf)
     }
     ensures {
         (l : ℕ) → l < 4 →
@@ -106,8 +138,8 @@ fn min_quot_step_f64x4(
     let nz = vd.simd_ne(vzero);
     let safe_d = nz.select(vd, vone);
     let q = vn / safe_d;
-    let take = nz & q.simd_lt(vmin);
-    take.select(q, vmin)
+    let cand = nz.select(q, vinf);
+    cand.simd_lt(vmin).select(cand, vmin)
 }
 
 #[inline(always)]
@@ -150,9 +182,9 @@ fn constr_mask_step_f64x4(
 ) -> (mask64x4, f64x4)
     requires {
         ((l : ℕ) → l < 4 → specs.lane_f64 v05 l ≡ specs.sd_f64_half)
-        × ((l : ℕ) → l < 4 → specs.lane_f64 v15 l ≡ specs.sd_f64_three_halves)
+        × ((l : ℕ) → l < 4 → specs.lane_f64 v15 l ≡ specs.three_halves64)
         × ((l : ℕ) → l < 4 → specs.lane_f64 vzero l ≡ specs.zero64)
-        × ((l : ℕ) → l < 4 → specs.lane_f64 vone l ≡ specs.sd_f64_one)
+        × ((l : ℕ) → l < 4 → specs.lane_f64 vone l ≡ specs.one64)
     }
     ensures mask_len { length (specs.bools result.0) ≡ 4 }
     ensures mask_lanes {
@@ -186,8 +218,58 @@ fn mask_or_f64x4(a: mask64x4, b: mask64x4) -> mask64x4
 }
 
 // ============================================================================
-// 1. Weighted RMS Norm (`wrms_norm_f64_base` & `wrms_norm_f64_opt`)
+// 1. Weighted Square Sum, WRMS Norm & WL2 Norm
 // ============================================================================
+
+#[inline(always)]
+fn wsqr_sum_f64_base(x: &[f64], w: &[f64]) -> f64
+    requires { length w.now ≡ length x.now }
+    ensures { canonicalize result ≡ specs.wrms_sum_seq_f64 x.now w.now (length x.now) }
+{
+    let n = x.len();
+    let mut sum: f64 = 0.0;
+    let mut i: usize = 0;
+    'wrms_base_loop: while i < n {
+        let t = mul64(x[i], w[i]);
+        sum = add64(sum, mul64(t, t));
+        i += 1;
+    }
+    sum
+}
+
+#[inline(always)]
+fn wsqr_sum_f64_opt(x: &[f64], w: &[f64]) -> f64
+    requires { length w.now ≡ length x.now }
+    ensures { canonicalize result ≡ specs.wrms_sum_opt_f64 x.now w.now (length x.now) }
+{
+    let n = x.len();
+    let limit16 = n - (n % 16);
+    let limit4 = n - (n % 4);
+    let mut v0 = f64x4::splat(0.0);
+    let mut v1 = f64x4::splat(0.0);
+    let mut v2 = f64x4::splat(0.0);
+    let mut v3 = f64x4::splat(0.0);
+    let mut i: usize = 0;
+    'wrms_opt_vec16: while i < limit16 {
+        v0 = wrms_step_f64x4(v0, load_f64x4(x, i), load_f64x4(w, i));
+        v1 = wrms_step_f64x4(v1, load_f64x4(x, i + 4), load_f64x4(w, i + 4));
+        v2 = wrms_step_f64x4(v2, load_f64x4(x, i + 8), load_f64x4(w, i + 8));
+        v3 = wrms_step_f64x4(v3, load_f64x4(x, i + 12), load_f64x4(w, i + 12));
+        i += 16;
+    }
+    let mut v_sum = wrms_combine4_f64x4(v0, v1, v2, v3);
+    'wrms_opt_vec4: while i < limit4 {
+        v_sum = wrms_step_f64x4(v_sum, load_f64x4(x, i), load_f64x4(w, i));
+        i += 4;
+    }
+    let mut acc = hsum4_f64x4(v_sum);
+    'wrms_opt_tail: while i < n {
+        let t = mul64(x[i], w[i]);
+        acc = fir_mac_fma64(acc, t, t);
+        i += 1;
+    }
+    acc
+}
 
 /// Sequential weighted RMS norm: `sqrt(sum_i ((x[i]*w[i])*(x[i]*w[i])) / n)`, `0.0` if `n == 0`.
 #[inline(never)]
@@ -199,14 +281,7 @@ pub fn wrms_norm_f64_base(x: &[f64], w: &[f64]) -> f64
     if n == 0 {
         return 0.0;
     }
-    let mut sum: f64 = 0.0;
-    let mut i: usize = 0;
-    'wrms_base_loop: while i < n {
-        let t = mul64(x[i], w[i]);
-        sum = add64(sum, mul64(t, t));
-        i += 1;
-    }
-    sqrt64_total(div64(sum, usize_to_f64_total(n)))
+    sqrt64_total(div64(wsqr_sum_f64_base(x, w), usize_to_f64_total(n)))
 }
 
 /// 4x unrolled AVX2 `f64x4` FMA weighted RMS norm (16 doubles/iter + 4-wide + scalar FMA tail).
@@ -219,43 +294,87 @@ pub fn wrms_norm_f64_opt(x: &[f64], w: &[f64]) -> f64
     if n == 0 {
         return 0.0;
     }
-    let limit16 = n - (n % 16);
-    let limit4 = n - (n % 4);
-    let mut v0 = splat_f64x4(0.0);
-    let mut v1 = splat_f64x4(0.0);
-    let mut v2 = splat_f64x4(0.0);
-    let mut v3 = splat_f64x4(0.0);
-    let mut i: usize = 0;
-    'wrms_opt_vec16: while i < limit16 {
-        let t0 = mul_f64x4(load_f64x4(x, i), load_f64x4(w, i));
-        v0 = fir_mac_fma_f64x4(v0, t0, t0);
-        let t1 = mul_f64x4(load_f64x4(x, i + 4), load_f64x4(w, i + 4));
-        v1 = fir_mac_fma_f64x4(v1, t1, t1);
-        let t2 = mul_f64x4(load_f64x4(x, i + 8), load_f64x4(w, i + 8));
-        v2 = fir_mac_fma_f64x4(v2, t2, t2);
-        let t3 = mul_f64x4(load_f64x4(x, i + 12), load_f64x4(w, i + 12));
-        v3 = fir_mac_fma_f64x4(v3, t3, t3);
-        i += 16;
-    }
-    let v01 = add_f64x4(v0, v1);
-    let v23 = add_f64x4(v2, v3);
-    let mut v_sum = add_f64x4(v01, v23);
-    'wrms_opt_vec4: while i < limit4 {
-        let t = mul_f64x4(load_f64x4(x, i), load_f64x4(w, i));
-        v_sum = fir_mac_fma_f64x4(v_sum, t, t);
-        i += 4;
-    }
-    let mut acc = hsum_f64x4(v_sum);
-    'wrms_opt_tail: while i < n {
-        let t = mul64(x[i], w[i]);
-        acc = fir_mac_fma64(acc, t, t);
-        i += 1;
-    }
-    sqrt64_total(div64(acc, usize_to_f64_total(n)))
+    sqrt64_total(div64(wsqr_sum_f64_opt(x, w), usize_to_f64_total(n)))
+}
+
+/// Sequential weighted L2 norm: `sqrt(sum_i ((x[i]*w[i])*(x[i]*w[i])))`.
+#[inline(never)]
+pub fn wl2_norm_f64_base(x: &[f64], w: &[f64]) -> f64
+    requires { length w.now ≡ length x.now }
+    ensures { canonicalize result ≡ specs.wl2_norm_base_f64 x.now w.now (length x.now) }
+{
+    sqrt64_total(wsqr_sum_f64_base(x, w))
+}
+
+/// 4x unrolled AVX2 `f64x4` FMA weighted L2 norm.
+#[inline(never)]
+pub fn wl2_norm_f64_opt(x: &[f64], w: &[f64]) -> f64
+    requires { length w.now ≡ length x.now }
+    ensures { canonicalize result ≡ specs.wl2_norm_opt_f64 x.now w.now (length x.now) }
+{
+    sqrt64_total(wsqr_sum_f64_opt(x, w))
 }
 
 // ============================================================================
-// 2. Minimum Quotient (`min_quotient_f64_base` & `min_quotient_f64_opt`)
+// 2. Max Norm (`max_norm_f64_base` & `max_norm_f64_opt`)
+// ============================================================================
+
+/// Sequential infinity norm (`N_VMaxNorm`): `max(0.0, max_i |x[i]|)`.
+#[inline(never)]
+pub fn max_norm_f64_base(x: &[f64]) -> f64
+    ensures { result ≡ specs.max_norm_seq_f64 x.now (length x.now) }
+{
+    let n = x.len();
+    let mut best: f64 = 0.0;
+    let mut i: usize = 0;
+    'max_base_loop: while i < n {
+        let a = x[i].abs();
+        if best < a {
+            best = a;
+        }
+        i += 1;
+    }
+    best
+}
+
+/// 4x unrolled AVX2 `f64x4` max norm (proved IEEE-754 equivalent to `base` via `dsp_core::FloatMinMax`).
+#[inline(never)]
+pub fn max_norm_f64_opt(x: &[f64]) -> f64
+    ensures { specs.float_nonneg_eq result (specs.max_norm_seq_f64 x.now (length x.now)) }
+{
+    let n = x.len();
+    let limit16 = n - (n % 16);
+    let limit4 = n - (n % 4);
+    let mut v0 = f64x4::splat(0.0);
+    let mut v1 = f64x4::splat(0.0);
+    let mut v2 = f64x4::splat(0.0);
+    let mut v3 = f64x4::splat(0.0);
+    let mut i: usize = 0;
+    'max_opt_vec16: while i < limit16 {
+        v0 = absmax_step_f64x4(v0, load_f64x4(x, i));
+        v1 = absmax_step_f64x4(v1, load_f64x4(x, i + 4));
+        v2 = absmax_step_f64x4(v2, load_f64x4(x, i + 8));
+        v3 = absmax_step_f64x4(v3, load_f64x4(x, i + 12));
+        i += 16;
+    }
+    let mut v_max = max_pair_f64x4(max_pair_f64x4(v0, v1), max_pair_f64x4(v2, v3));
+    'max_opt_vec4: while i < limit4 {
+        v_max = absmax_step_f64x4(v_max, load_f64x4(x, i));
+        i += 4;
+    }
+    let mut best = hmax_f64x4(v_max);
+    'max_opt_tail: while i < n {
+        let a = x[i].abs();
+        if best < a {
+            best = a;
+        }
+        i += 1;
+    }
+    best
+}
+
+// ============================================================================
+// 3. Minimum Quotient (`min_quotient_f64_base` & `min_quotient_f64_opt`)
 // ============================================================================
 
 /// Sequential minimum quotient skipping `denom[i] == 0.0`, returning `DBL_MAX` if none.
@@ -280,7 +399,7 @@ pub fn min_quotient_f64_base(num: &[f64], denom: &[f64]) -> f64
     best
 }
 
-/// 2x unrolled branchless AVX2 `f64x4` minimum quotient (8 doubles/iter + 4-wide + scalar tail).
+/// 4x unrolled branchless AVX2 `f64x4` minimum quotient (`+inf` sentinel -> `vminpd`, 16 doubles/iter).
 #[inline(never)]
 pub fn min_quotient_f64_opt(num: &[f64], denom: &[f64]) -> f64
     requires { length denom.now ≡ length num.now }
@@ -288,27 +407,62 @@ pub fn min_quotient_f64_opt(num: &[f64], denom: &[f64]) -> f64
 {
     let n = num.len();
     let dbl_max = f64::from_bits(0x7fefffffffffffffu64);
-    let limit8 = n - (n % 8);
+    let pos_inf = f64::from_bits(0x7ff0000000000000u64);
+    let limit16 = n - (n % 16);
     let limit4 = n - (n % 4);
-    let vzero = splat_f64x4(0.0);
-    let vone = splat_f64x4(1.0);
-    let mut vmin0 = splat_f64x4(dbl_max);
-    let mut vmin1 = splat_f64x4(dbl_max);
+    let vzero = f64x4::splat(0.0);
+    let vone = f64x4::splat(1.0);
+    let vinf = f64x4::splat(pos_inf);
+    let mut vmin0 = f64x4::splat(dbl_max);
+    let mut vmin1 = f64x4::splat(dbl_max);
+    let mut vmin2 = f64x4::splat(dbl_max);
+    let mut vmin3 = f64x4::splat(dbl_max);
     let mut i: usize = 0;
-    'mq_opt_vec8: while i < limit8 {
-        vmin0 = min_quot_step_f64x4(vmin0, load_f64x4(num, i), load_f64x4(denom, i), vzero, vone);
+    'mq_opt_vec16: while i < limit16 {
+        vmin0 = min_quot_step_f64x4(
+            vmin0,
+            load_f64x4(num, i),
+            load_f64x4(denom, i),
+            vzero,
+            vone,
+            vinf,
+        );
         vmin1 = min_quot_step_f64x4(
             vmin1,
             load_f64x4(num, i + 4),
             load_f64x4(denom, i + 4),
             vzero,
             vone,
+            vinf,
         );
-        i += 8;
+        vmin2 = min_quot_step_f64x4(
+            vmin2,
+            load_f64x4(num, i + 8),
+            load_f64x4(denom, i + 8),
+            vzero,
+            vone,
+            vinf,
+        );
+        vmin3 = min_quot_step_f64x4(
+            vmin3,
+            load_f64x4(num, i + 12),
+            load_f64x4(denom, i + 12),
+            vzero,
+            vone,
+            vinf,
+        );
+        i += 16;
     }
-    let mut vmin = min_pair_f64x4(vmin0, vmin1);
+    let mut vmin = min_pair_f64x4(min_pair_f64x4(vmin0, vmin1), min_pair_f64x4(vmin2, vmin3));
     'mq_opt_vec4: while i < limit4 {
-        vmin = min_quot_step_f64x4(vmin, load_f64x4(num, i), load_f64x4(denom, i), vzero, vone);
+        vmin = min_quot_step_f64x4(
+            vmin,
+            load_f64x4(num, i),
+            load_f64x4(denom, i),
+            vzero,
+            vone,
+            vinf,
+        );
         i += 4;
     }
     let mut best = hmin_f64x4(vmin);
@@ -326,10 +480,10 @@ pub fn min_quotient_f64_opt(num: &[f64], denom: &[f64]) -> f64
 }
 
 // ============================================================================
-// 3. Constraint Mask (`constr_mask_f64_base` & `constr_mask_f64_opt`)
+// 4. Constraint Mask (`constr_mask_f64_base` & `constr_mask_f64_opt`)
 // ============================================================================
 
-/// Scalar constraint mask matching `N_VConstrMask_Kokkos` (`0 bit diff` on `m[]` & exact `u32`).
+/// Scalar constraint mask matching `N_VConstrMask` (`0 bit diff` on `m[]` & exact `u32`).
 #[inline(never)]
 pub fn constr_mask_f64_base(c: &[f64], x: &[f64], m: &mut [f64]) -> u32
     requires { (length x.now ≡ length c.now) × (length m.old ≡ length c.now) }
@@ -356,7 +510,7 @@ pub fn constr_mask_f64_base(c: &[f64], x: &[f64], m: &mut [f64]) -> u32
     if violated { 0u32 } else { 1u32 }
 }
 
-/// 2x unrolled branchless AVX2 `f64x4` constraint mask (proved lane-for-lane equivalent to `base`).
+/// 4x unrolled branchless AVX2 `f64x4` constraint mask (proved lane-for-lane equivalent to `base`).
 #[inline(never)]
 pub fn constr_mask_f64_opt(c: &[f64], x: &[f64], m: &mut [f64]) -> u32
     requires { (length x.now ≡ length c.now) × (length m.old ≡ length c.now) }
@@ -369,13 +523,15 @@ pub fn constr_mask_f64_opt(c: &[f64], x: &[f64], m: &mut [f64]) -> u32
     ensures flag { result ≡ specs.constr_all_ok_u32 c.now x.now (length c.now) }
 {
     let n = c.len();
-    let v05 = splat_f64x4(0.5);
-    let v15 = splat_f64x4(1.5);
-    let vzero = splat_f64x4(0.0);
-    let vone = splat_f64x4(1.0);
+    let limit16 = n - (n % 16);
+    let limit4 = n - (n % 4);
+    let v05 = f64x4::splat(0.5);
+    let v15 = f64x4::splat(1.5);
+    let vzero = f64x4::splat(0.0);
+    let vone = f64x4::splat(1.0);
     let mut any_viol = mask64x4::splat(false);
     let mut i: usize = 0;
-    'cm_opt_vec8: while n - i >= 8 {
+    'cm_opt_vec16: while i < limit16 {
         let (v0, m0) = constr_mask_step_f64x4(
             load_f64x4(c, i),
             load_f64x4(x, i),
@@ -396,9 +552,29 @@ pub fn constr_mask_f64_opt(c: &[f64], x: &[f64], m: &mut [f64]) -> u32
         );
         store_f64x4(m, i + 4, m1);
         any_viol = mask_or_f64x4(any_viol, v1);
-        i += 8;
+        let (v2, m2) = constr_mask_step_f64x4(
+            load_f64x4(c, i + 8),
+            load_f64x4(x, i + 8),
+            v05,
+            v15,
+            vzero,
+            vone,
+        );
+        store_f64x4(m, i + 8, m2);
+        any_viol = mask_or_f64x4(any_viol, v2);
+        let (v3, m3) = constr_mask_step_f64x4(
+            load_f64x4(c, i + 12),
+            load_f64x4(x, i + 12),
+            v05,
+            v15,
+            vzero,
+            vone,
+        );
+        store_f64x4(m, i + 12, m3);
+        any_viol = mask_or_f64x4(any_viol, v3);
+        i += 16;
     }
-    'cm_opt_vec4: while n - i >= 4 {
+    'cm_opt_vec4: while i < limit4 {
         let (v0, m0) = constr_mask_step_f64x4(
             load_f64x4(c, i),
             load_f64x4(x, i),
@@ -434,7 +610,7 @@ mod tests {
     use dsp_core::sub64;
 
     #[test]
-    fn test_wrms_norm_all_tails()
+    fn test_wrms_and_wl2_norm_all_tails()
         panics_only_if { ⊤ }
     {
         let mut x_buf = [0.0f64; 37];
@@ -451,24 +627,52 @@ mod tests {
             let w = w_buf.split_at(len).0;
             let rb = wrms_norm_f64_base(x, w);
             let ro = wrms_norm_f64_opt(x, w);
+            let lb = wl2_norm_f64_base(x, w);
+            let lo = wl2_norm_f64_opt(x, w);
             if len == 0 {
                 assert_eq!(rb.to_bits(), 0u64);
                 assert_eq!(ro.to_bits(), 0u64);
+                assert_eq!(lb.to_bits(), 0u64);
+                assert_eq!(lo.to_bits(), 0u64);
             } else {
                 assert!(sub64(rb, ro).abs() <= 1e-13);
+                assert!(sub64(lb, lo).abs() <= 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn test_max_norm_all_tails_and_signs()
+        panics_only_if { ⊤ }
+    {
+        let mut x_buf = [0.0f64; 37];
+        for i in 0..37 {
+            let v = sub64(mul64(i as f64, 0.75), 14.0);
+            x_buf[i] = if i % 3 == 0 { -v } else if i == 5 { -0.0 } else { v };
+        }
+        let lens: [usize; 11] = [0, 1, 3, 4, 5, 7, 8, 15, 16, 17, 37];
+        for li in 0..11 {
+            let len = lens[li];
+            assert!(len <= 37);
+            let x = x_buf.split_at(len).0;
+            let rb = max_norm_f64_base(x);
+            let ro = max_norm_f64_opt(x);
+            assert_eq!(rb.to_bits(), ro.to_bits());
+        }
+        let neg_zeros = [-0.0f64; 19];
+        assert_eq!(max_norm_f64_base(&neg_zeros).to_bits(), 0u64);
+        assert_eq!(max_norm_f64_opt(&neg_zeros).to_bits(), 0u64);
     }
 
     #[test]
     fn test_min_quotient_all_tails_and_zeros()
         panics_only_if { ⊤ }
     {
-        let mut num_buf = [0.0f64; 25];
-        let mut den_buf = [0.0f64; 25];
-        let z_den = [0.0f64; 25];
-        for i in 0..25 {
-            num_buf[i] = sub64(mul64(i as f64, 0.5), 6.0);
+        let mut num_buf = [0.0f64; 37];
+        let mut den_buf = [0.0f64; 37];
+        let z_den = [0.0f64; 37];
+        for i in 0..37 {
+            num_buf[i] = sub64(mul64(i as f64, 0.5), 9.0);
             den_buf[i] = if i % 4 == 1 {
                 0.0
             } else if i % 4 == 2 {
@@ -477,10 +681,10 @@ mod tests {
                 add64(0.5, mul64(i as f64, 0.25))
             };
         }
-        let lens: [usize; 9] = [0, 1, 3, 4, 5, 7, 8, 9, 25];
-        for li in 0..9 {
+        let lens: [usize; 11] = [0, 1, 3, 4, 5, 7, 8, 15, 16, 17, 37];
+        for li in 0..11 {
             let len = lens[li];
-            assert!(len <= 25);
+            assert!(len <= 37);
             let num = num_buf.split_at(len).0;
             let den = den_buf.split_at(len).0;
             let rb = min_quotient_f64_base(num, den);
@@ -499,20 +703,22 @@ mod tests {
     fn test_constr_mask_all_codes_and_tails()
         panics_only_if { ⊤ }
     {
-        let c_buf: [f64; 15] = [
-            -2.0, -2.0, -2.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0,
-        ];
-        let x_buf: [f64; 15] = [
-            -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0,
-        ];
-        let lens: [usize; 8] = [0, 1, 3, 4, 5, 8, 9, 15];
-        for li in 0..8 {
+        let mut c_buf = [0.0f64; 37];
+        let mut x_buf = [0.0f64; 37];
+        let codes: [f64; 5] = [-2.0, -1.0, 0.0, 1.0, 2.0];
+        let xs: [f64; 3] = [-1.0, 0.0, 1.0];
+        for i in 0..37 {
+            c_buf[i] = codes[i % 5];
+            x_buf[i] = xs[i % 3];
+        }
+        let lens: [usize; 11] = [0, 1, 3, 4, 5, 7, 8, 15, 16, 17, 37];
+        for li in 0..11 {
             let len = lens[li];
-            assert!(len <= 15);
+            assert!(len <= 37);
             let c = c_buf.split_at(len).0;
             let x = x_buf.split_at(len).0;
-            let mut mb = [0.0f64; 15];
-            let mut mo = [0.0f64; 15];
+            let mut mb = [0.0f64; 37];
+            let mut mo = [0.0f64; 37];
             let ok_b = constr_mask_f64_base(c, x, mb.split_at_mut(len).0);
             let ok_o = constr_mask_f64_opt(c, x, mo.split_at_mut(len).0);
             assert_eq!(ok_b, ok_o);

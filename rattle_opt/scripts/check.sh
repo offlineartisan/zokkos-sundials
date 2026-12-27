@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CACHE="${RATTLE_BAZEL_DISK_CACHE:-$HOME/.cache/rattle-bazel-disk-cache}"
 RATTLE_DSP="${RATTLE_DSP:-$HOME/rattle}"
+JOBS="${RATTLE_BAZEL_JOBS:-4}"
 
 cd "$ROOT"
 mkdir -p "$ROOT/build"
@@ -27,8 +28,8 @@ fi
 echo "[1/8] Checking frozen oracle SHA-256 digests..."
 (cd oracle && sha256sum -c SHA256SUMS.txt)
 
-echo "[2/8] Checking 0 axioms, proved = True, and 0 unsafe in sundials_kernels/src/..."
-if grep -rnE '^\s*axiom\b|\bunproved\b|proved\s*=\s*False' sundials_kernels src proofs BUILD.bazel; then
+echo "[2/8] Checking 0 axioms, proved = True, and 0 unsafe in sundials_kernels/src/ & dsp_core..."
+if grep -rnE '^\s*axiom\b|\bunproved\b|proved\s*=\s*False' sundials_kernels src proofs BUILD.bazel "$RATTLE_DSP/proofs/dsp_core"; then
     echo "FAIL: found forbidden axiom / unproved / proved = False"
     exit 1
 fi
@@ -45,11 +46,18 @@ if echo "$DUP_OUT" | grep -q "DUPLICATE"; then
     exit 1
 fi
 
-echo "[4/8] Running Bazel formal proofs & unit tests (//sundials_kernels:all)..."
-bazel test --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" --nocache_test_results //sundials_kernels:all
+echo "[4/8] Running Bazel formal proofs & unit tests (@rattle_dsp_proofs//dsp_core & //sundials_kernels:all)..."
+bazel test --jobs="$JOBS" \
+    --override_module=rattle="$RATTLE_DSP/rattle" \
+    --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" \
+    --disk_cache="$CACHE" --nocache_test_results \
+    @rattle_dsp_proofs//dsp_core:dsp_core_test //sundials_kernels:all
 
 echo "[5/8] Building libsundials_rattle.so..."
-bazel build --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" //:sundials_bridge //:libsundials_rattle.so
+bazel build --jobs="$JOBS" \
+    --override_module=rattle="$RATTLE_DSP/rattle" \
+    --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" \
+    --disk_cache="$CACHE" //:sundials_bridge //:libsundials_rattle.so
 mkdir -p build
 cp -f bazel-bin/libsundials_rattle.so build/libsundials_rattle.so
 
@@ -58,6 +66,10 @@ NM_OUT="$(nm -D build/libsundials_rattle.so)"
 for sym in \
     sundials_rattle_wrms_norm_f64_base \
     sundials_rattle_wrms_norm_f64_opt \
+    sundials_rattle_wl2_norm_f64_base \
+    sundials_rattle_wl2_norm_f64_opt \
+    sundials_rattle_max_norm_f64_base \
+    sundials_rattle_max_norm_f64_opt \
     sundials_rattle_min_quotient_f64_base \
     sundials_rattle_min_quotient_f64_opt \
     sundials_rattle_constr_mask_f64_base \
@@ -68,16 +80,24 @@ for sym in \
     fi
 done
 
-echo "[7/8] Auditing disassembly (0 ud2 in all 6 kernels + AVX2 ymm in all 3 *_opt kernels)..."
+echo "[7/8] Auditing disassembly (0 ud2 in all 10 kernels + AVX2 ymm in all 5 *_opt kernels)..."
 for sym in \
     sundials_rattle_wrms_norm_f64_base \
     sundials_rattle_wrms_norm_f64_opt \
+    sundials_rattle_wl2_norm_f64_base \
+    sundials_rattle_wl2_norm_f64_opt \
+    sundials_rattle_max_norm_f64_base \
+    sundials_rattle_max_norm_f64_opt \
     sundials_rattle_min_quotient_f64_base \
     sundials_rattle_min_quotient_f64_opt \
     sundials_rattle_constr_mask_f64_base \
     sundials_rattle_constr_mask_f64_opt \
     sundials_kernels::wrms_norm_f64_base \
     sundials_kernels::wrms_norm_f64_opt \
+    sundials_kernels::wl2_norm_f64_base \
+    sundials_kernels::wl2_norm_f64_opt \
+    sundials_kernels::max_norm_f64_base \
+    sundials_kernels::max_norm_f64_opt \
     sundials_kernels::min_quotient_f64_base \
     sundials_kernels::min_quotient_f64_opt \
     sundials_kernels::constr_mask_f64_base \
@@ -90,6 +110,8 @@ for sym in \
 done
 for opt_sym in \
     sundials_kernels::wrms_norm_f64_opt \
+    sundials_kernels::wl2_norm_f64_opt \
+    sundials_kernels::max_norm_f64_opt \
     sundials_kernels::min_quotient_f64_opt \
     sundials_kernels::constr_mask_f64_opt; do
     DISASM="$(objdump -d --disassemble="$opt_sym" build/libsundials_rattle.so)"

@@ -12,11 +12,11 @@ extern "C" {
 #endif
 
 // ============================================================================
-// 1. Weighted RMS Norm (N_VWSqrSumLocal_Kokkos + N_VWrmsNorm_Kokkos)
+// 1. Weighted RMS Norm (N_VWSqrSumLocal + N_VWrmsNorm)
 // Precondition: x_len == w_len, non-NULL when len > 0.
 // Returns sqrt(sum_{i} (x[i] * w[i])^2 / n), or 0.0 when n == 0.
 // Contract: base matches sequential (x[i]*w[i])*(x[i]*w[i]) + sqrt(sum / n);
-//           opt uses 4x unrolled AVX2/AVX-512 FMA accumulation (rel < 1e-13).
+//           opt uses 4x unrolled AVX2 FMA accumulation (rel < 1e-13).
 // ============================================================================
 double sundials_rattle_wrms_norm_f64_base(const double* x, size_t x_len,
                                           const double* w, size_t w_len);
@@ -24,7 +24,29 @@ double sundials_rattle_wrms_norm_f64_opt(const double* x, size_t x_len,
                                          const double* w, size_t w_len);
 
 // ============================================================================
-// 2. Minimum Quotient (N_VMinQuotient_Kokkos)
+// 2. Weighted L2 Norm (N_VWSqrSumLocal + N_VWL2Norm)
+// Precondition: x_len == w_len, non-NULL when len > 0.
+// Returns sqrt(sum_{i} (x[i] * w[i])^2), or 0.0 when n == 0.
+// Contract: base matches sequential (x[i]*w[i])*(x[i]*w[i]) + sqrt(sum);
+//           opt uses 4x unrolled AVX2 FMA accumulation (rel < 1e-13).
+// ============================================================================
+double sundials_rattle_wl2_norm_f64_base(const double* x, size_t x_len,
+                                         const double* w, size_t w_len);
+double sundials_rattle_wl2_norm_f64_opt(const double* x, size_t x_len,
+                                        const double* w, size_t w_len);
+
+// ============================================================================
+// 3. Infinity / Max Norm (N_VMaxNorm)
+// Precondition: non-NULL when x_len > 0.
+// Returns max(0.0, max_{i} |x[i]|).
+// Contract: Regime B exact 0-ULP IEEE-754 equivalence (opt == base) proved
+//           for all lengths and inputs via dsp_core::FloatMinMax monoid.
+// ============================================================================
+double sundials_rattle_max_norm_f64_base(const double* x, size_t x_len);
+double sundials_rattle_max_norm_f64_opt(const double* x, size_t x_len);
+
+// ============================================================================
+// 4. Minimum Quotient (N_VMinQuotient)
 // Precondition: num_len == denom_len, non-NULL when len > 0.
 // Returns min_{denom[i] != 0.0} (num[i] / denom[i]), or DBL_MAX
 // (0x7fefffffffffffff) if n == 0 or every denom[i] == 0.0.
@@ -36,7 +58,7 @@ double sundials_rattle_min_quotient_f64_opt(const double* num, size_t num_len,
                                             const double* denom, size_t denom_len);
 
 // ============================================================================
-// 3. Constraint Mask (N_VConstrMask_Kokkos)
+// 5. Constraint Mask (N_VConstrMask)
 // Precondition: c_len == x_len == m_len, non-aliasing, non-NULL when len > 0.
 // Writes m[i] = 1.0 if constraint c[i] is violated by x[i], else 0.0:
 //   (|c[i]| > 1.5 && c[i] * x[i] <= 0.0) || (|c[i]| > 0.5 && c[i] * x[i] < 0.0)
