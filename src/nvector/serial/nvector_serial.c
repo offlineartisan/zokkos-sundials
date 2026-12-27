@@ -621,18 +621,35 @@ sunrealtype N_VDotProd_Serial(N_Vector x, N_Vector y)
 
 sunrealtype N_VMaxNorm_Serial(N_Vector x)
 {
-  sunindextype i, N;
-  sunrealtype max, *xd;
+  sunindextype i, N, limit8;
+  sunrealtype m[8] = {ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO};
+  sunrealtype max;
+  const sunrealtype* xd = NULL;
+  int k;
+
+  N      = NV_LENGTH_S(x);
+  xd     = NV_DATA_S(x);
+  limit8 = N - (N % 8);
+
+  for (i = 0; i < limit8; i += 8)
+  {
+    for (k = 0; k < 8; k++)
+    {
+      const sunrealtype a = SUNRabs(xd[i + k]);
+      m[k]                = (a > m[k]) ? a : m[k];
+    }
+  }
 
   max = ZERO;
-  xd  = NULL;
-
-  N  = NV_LENGTH_S(x);
-  xd = NV_DATA_S(x);
-
-  for (i = 0; i < N; i++)
+  for (k = 0; k < 8; k++)
   {
-    if (SUNRabs(xd[i]) > max) { max = SUNRabs(xd[i]); }
+    if (m[k] > max) { max = m[k]; }
+  }
+
+  for (; i < N; i++)
+  {
+    const sunrealtype a = SUNRabs(xd[i]);
+    if (a > max) { max = a; }
   }
 
   return (max);
@@ -647,25 +664,40 @@ sunrealtype N_VWrmsNorm_Serial(N_Vector x, N_Vector w)
   return norm;
 }
 
-sunrealtype N_VWSqrSumLocal_Serial(N_Vector x, N_Vector w)
+static sunrealtype v_wsqr_sum_serial(sunindextype N, const sunrealtype* xd,
+                                     const sunrealtype* wd)
 {
-  sunindextype i, N;
-  sunrealtype sum, prodi, *xd, *wd;
+  sunindextype i, limit8;
+  sunrealtype acc[8] = {ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO};
+  sunrealtype sum;
+  int k;
 
-  sum = ZERO;
-  xd = wd = NULL;
+  limit8 = N - (N % 8);
 
-  N  = NV_LENGTH_S(x);
-  xd = NV_DATA_S(x);
-  wd = NV_DATA_S(w);
-
-  for (i = 0; i < N; i++)
+  for (i = 0; i < limit8; i += 8)
   {
-    prodi = xd[i] * wd[i];
+    for (k = 0; k < 8; k++)
+    {
+      const sunrealtype prodi = xd[i + k] * wd[i + k];
+      acc[k] += SUNSQR(prodi);
+    }
+  }
+
+  sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) +
+        ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+
+  for (; i < N; i++)
+  {
+    const sunrealtype prodi = xd[i] * wd[i];
     sum += SUNSQR(prodi);
   }
 
-  return (sum);
+  return sum;
+}
+
+sunrealtype N_VWSqrSumLocal_Serial(N_Vector x, N_Vector w)
+{
+  return v_wsqr_sum_serial(NV_LENGTH_S(x), NV_DATA_S(x), NV_DATA_S(w));
 }
 
 sunrealtype N_VWrmsNormMask_Serial(N_Vector x, N_Vector w, N_Vector id)
@@ -724,23 +756,9 @@ sunrealtype N_VMin_Serial(N_Vector x)
 
 sunrealtype N_VWL2Norm_Serial(N_Vector x, N_Vector w)
 {
-  sunindextype i, N;
-  sunrealtype sum, prodi, *xd, *wd;
-
-  sum = ZERO;
-  xd = wd = NULL;
-
-  N  = NV_LENGTH_S(x);
-  xd = NV_DATA_S(x);
-  wd = NV_DATA_S(w);
-
-  for (i = 0; i < N; i++)
-  {
-    prodi = xd[i] * wd[i];
-    sum += SUNSQR(prodi);
-  }
-
-  return (SUNRsqrt(sum));
+  const sunrealtype sum =
+    v_wsqr_sum_serial(NV_LENGTH_S(x), NV_DATA_S(x), NV_DATA_S(w));
+  return SUNRsqrt(sum);
 }
 
 sunrealtype N_VL1Norm_Serial(N_Vector x)
@@ -800,66 +818,83 @@ sunbooleantype N_VInvTest_Serial(N_Vector x, N_Vector z)
 sunbooleantype N_VConstrMask_Serial(N_Vector c, N_Vector x, N_Vector m)
 {
   sunindextype i, N;
-  sunrealtype temp;
-  sunrealtype *cd, *xd, *md;
-  sunbooleantype test;
-
-  cd = xd = md = NULL;
+  const sunrealtype *cd, *xd;
+  sunrealtype* md;
+  int any_viol;
 
   N  = NV_LENGTH_S(x);
   xd = NV_DATA_S(x);
   cd = NV_DATA_S(c);
   md = NV_DATA_S(m);
 
-  temp = ZERO;
+  any_viol = 0;
 
   for (i = 0; i < N; i++)
   {
-    md[i] = ZERO;
+    const sunrealtype ci   = cd[i];
+    const sunrealtype ac   = SUNRabs(ci);
+    const sunrealtype prod = xd[i] * ci;
+    const int viol =
+      ((ac > ONEPT5) & (prod <= ZERO)) | ((ac > HALF) & (prod < ZERO));
 
-    /* Continue if no constraints were set for the variable */
-    if (cd[i] == ZERO) { continue; }
-
-    /* Check if a set constraint has been violated */
-    test = (SUNRabs(cd[i]) > ONEPT5 && xd[i] * cd[i] <= ZERO) ||
-           (SUNRabs(cd[i]) > HALF && xd[i] * cd[i] < ZERO);
-    if (test) { temp = md[i] = ONE; }
+    md[i] = viol ? ONE : ZERO;
+    any_viol |= viol;
   }
 
   /* Return false if any constraint was violated */
-  return (temp == ONE) ? SUNFALSE : SUNTRUE;
+  return any_viol ? SUNFALSE : SUNTRUE;
 }
 
 sunrealtype N_VMinQuotient_Serial(N_Vector num, N_Vector denom)
 {
-  sunbooleantype notEvenOnce;
-  sunindextype i, N;
-  sunrealtype *nd, *dd, min;
+  sunindextype i, N, limit4;
+  const sunrealtype *nd, *dd;
+  const sunrealtype pos_inf = (sunrealtype)INFINITY;
+  sunrealtype m[4];
+  sunrealtype min;
+  int k, any_nz;
 
-  nd = dd = NULL;
+  N      = NV_LENGTH_S(num);
+  nd     = NV_DATA_S(num);
+  dd     = NV_DATA_S(denom);
+  limit4 = N - (N % 4);
 
-  N  = NV_LENGTH_S(num);
-  nd = NV_DATA_S(num);
-  dd = NV_DATA_S(denom);
+  for (k = 0; k < 4; k++) { m[k] = pos_inf; }
+  any_nz = 0;
 
-  notEvenOnce = SUNTRUE;
-  min         = SUN_BIG_REAL;
-
-  for (i = 0; i < N; i++)
+  for (i = 0; i < limit4; i += 4)
   {
-    if (dd[i] == ZERO) { continue; }
-    else
+    for (k = 0; k < 4; k++)
     {
-      if (!notEvenOnce) { min = SUNMIN(min, nd[i] / dd[i]); }
-      else
-      {
-        min         = nd[i] / dd[i];
-        notEvenOnce = SUNFALSE;
-      }
+      const sunrealtype d  = dd[i + k];
+      const int nz         = (d != ZERO);
+      const sunrealtype sd = nz ? d : ONE;
+      const sunrealtype q  = nd[i + k] / sd;
+      const sunrealtype c  = nz ? q : pos_inf;
+
+      m[k] = (c < m[k]) ? c : m[k];
+      any_nz |= nz;
     }
   }
 
-  return (min);
+  min = pos_inf;
+  for (k = 0; k < 4; k++)
+  {
+    if (m[k] < min) { min = m[k]; }
+  }
+
+  for (; i < N; i++)
+  {
+    const sunrealtype d = dd[i];
+    if (d != ZERO)
+    {
+      const sunrealtype q = nd[i] / d;
+      if (q < min) { min = q; }
+      any_nz = 1;
+    }
+  }
+
+  return any_nz ? min : SUN_BIG_REAL;
 }
 
 /*
@@ -1234,9 +1269,7 @@ SUNErrCode N_VWrmsNormVectorArray_Serial(int nvec, N_Vector* X, N_Vector* W,
 {
   SUNFunctionBegin(X[0]->sunctx);
   int i;
-  sunindextype j, N;
-  sunrealtype* wd = NULL;
-  sunrealtype* xd = NULL;
+  sunindextype N;
 
   /* invalid number of vectors */
   SUNAssert(nvec >= 1, SUN_ERR_ARG_OUTOFRANGE);
@@ -1255,11 +1288,9 @@ SUNErrCode N_VWrmsNormVectorArray_Serial(int nvec, N_Vector* X, N_Vector* W,
   /* compute the WRMS norm for each vector in the vector array */
   for (i = 0; i < nvec; i++)
   {
-    xd     = NV_DATA_S(X[i]);
-    wd     = NV_DATA_S(W[i]);
-    nrm[i] = ZERO;
-    for (j = 0; j < N; j++) { nrm[i] += SUNSQR(xd[j] * wd[j]); }
-    nrm[i] = SUNRsqrt(nrm[i] / N);
+    const sunrealtype sum =
+      v_wsqr_sum_serial(N, NV_DATA_S(X[i]), NV_DATA_S(W[i]));
+    nrm[i] = SUNRsqrt(sum / N);
   }
 
   return SUN_SUCCESS;

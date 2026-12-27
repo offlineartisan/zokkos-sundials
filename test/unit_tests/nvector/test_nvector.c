@@ -2009,7 +2009,7 @@ int Test_N_VConstrMask(N_Vector C, N_Vector X, N_Vector M,
   {
     set_element(M, i, NEG_ONE);
 
-    switch (i % 5)
+    switch (i % 7)
     {
     case 0:
       /* c = -2, test for < 0*/
@@ -2040,6 +2040,18 @@ int Test_N_VConstrMask(N_Vector C, N_Vector X, N_Vector M,
       set_element(C, i, TWO);
       set_element(X, i, NEG_TWO);
       break;
+
+    case 5:
+      /* c = -2, test for < 0 with x = 0 */
+      set_element(C, i, NEG_TWO);
+      set_element(X, i, ZERO);
+      break;
+
+    case 6:
+      /* c = 2, test for > 0 with x = 0 */
+      set_element(C, i, TWO);
+      set_element(X, i, ZERO);
+      break;
     }
   }
 
@@ -2051,7 +2063,7 @@ int Test_N_VConstrMask(N_Vector C, N_Vector X, N_Vector M,
   /* check mask vector */
   for (i = 0; i < local_length; i++)
   {
-    if ((i % 5) == 2)
+    if ((i % 7) == 2)
     {
       if (get_element(M, i) != ZERO) { failure = 1; }
     }

@@ -117,7 +117,8 @@ sunrealtype N_VWSqrSumLocal_Kokkos(N_Vector x, N_Vector w)
   Kokkos::parallel_reduce(
     "N_VWSqrSumLocal", typename VectorType::range_policy(0, xvec->Length()),
     KOKKOS_LAMBDA(const size_type i, sunrealtype& update) {
-      update += (xdata(i) * wdata(i) * xdata(i) * wdata(i));
+      const sunrealtype prodi = xdata(i) * wdata(i);
+      update += prodi * prodi;
     },
     gpu_result);
 
@@ -141,7 +142,10 @@ sunrealtype N_VWSqrSumMaskLocal_Kokkos(N_Vector x, N_Vector w, N_Vector id)
     "N_VWSqrSumMaskLocal", typename VectorType::range_policy(0, xvec->Length()),
     KOKKOS_LAMBDA(const size_type i, sunrealtype& update) {
       if (iddata(i) > sunrealtype{0.0})
-        update += (xdata(i) * wdata(i) * xdata(i) * wdata(i));
+      {
+        const sunrealtype prodi = xdata(i) * wdata(i);
+        update += prodi * prodi;
+      }
     },
     gpu_result);
 
@@ -222,20 +226,22 @@ sunbooleantype N_VConstrMask_Kokkos(N_Vector c, N_Vector x, N_Vector m)
 
   using size_type = typename VectorType::size_type;
 
-  sunrealtype sum{0.0};
+  int any_viol{0};
   Kokkos::parallel_reduce(
     "N_VConstrMask", typename VectorType::range_policy(0, mvec->Length()),
-    KOKKOS_LAMBDA(const size_type i, sunrealtype& update) {
-      bool test = (std::abs(cdata(i)) > sunrealtype{1.5} &&
-                   cdata(i) * xdata(i) <= sunrealtype{0.0}) ||
-                  (std::abs(cdata(i)) > sunrealtype{0.5} &&
-                   cdata(i) * xdata(i) < sunrealtype{0.0});
-      mdata(i) = test ? sunrealtype{1.0} : sunrealtype{0.0};
-      update += mdata(i);
+    KOKKOS_LAMBDA(const size_type i, int& update) {
+      const sunrealtype ci   = cdata(i);
+      const sunrealtype ac   = std::abs(ci);
+      const sunrealtype prod = ci * xdata(i);
+      const int viol =
+        ((ac > sunrealtype{1.5}) & (prod <= sunrealtype{0.0})) |
+        ((ac > sunrealtype{0.5}) & (prod < sunrealtype{0.0}));
+      mdata(i) = viol ? sunrealtype{1.0} : sunrealtype{0.0};
+      update |= viol;
     },
-    sum);
+    Kokkos::BOr<int>(any_viol));
 
-  return (sum < sunrealtype{0.5});
+  return (any_viol == 0) ? SUNTRUE : SUNFALSE;
 }
 
 template<class VectorType>
@@ -362,7 +368,8 @@ sunrealtype N_VMaxNorm_Kokkos(N_Vector x)
   Kokkos::parallel_reduce(
     "N_VMaxNorm", typename VectorType::range_policy(0, xvec->Length()),
     KOKKOS_LAMBDA(const size_type i, sunrealtype& update) {
-      if (std::abs(xdata(i)) > update) update = std::abs(xdata(i));
+      const sunrealtype ax = std::abs(xdata(i));
+      if (ax > update) { update = ax; }
     },
     Kokkos::Max<sunrealtype>(gpu_result));
 
@@ -402,10 +409,11 @@ sunrealtype N_VMinQuotient_Kokkos(N_Vector num, N_Vector denom)
   Kokkos::parallel_reduce(
     "N_VMinQuotient", typename VectorType::range_policy(0, nvec->Length()),
     KOKKOS_LAMBDA(const size_type i, sunrealtype& update) {
-      if (ddata(i) != sunrealtype{0.0})
-      {
-        if ((ndata(i) / ddata(i)) < update) update = ndata(i) / ddata(i);
-      }
+      const sunrealtype di     = ddata(i);
+      const bool nz            = (di != sunrealtype{0.0});
+      const sunrealtype safe_d = nz ? di : sunrealtype{1.0};
+      const sunrealtype q      = ndata(i) / safe_d;
+      if (nz && (q < update)) { update = q; }
     },
     Kokkos::Min<sunrealtype>(gpu_result));
 
