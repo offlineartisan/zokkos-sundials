@@ -28,13 +28,13 @@ fi
 echo "[1/8] Checking frozen oracle SHA-256 digests..."
 (cd oracle && sha256sum -c SHA256SUMS.txt)
 
-echo "[2/8] Checking 0 axioms, proved = True, and 0 unsafe in sundials_kernels/src/ & dsp_core..."
-if grep -rnE '^\s*axiom\b|\bunproved\b|proved\s*=\s*False' sundials_kernels src proofs BUILD.bazel "$RATTLE_DSP/proofs/dsp_core"; then
+echo "[2/8] Checking 0 axioms, proved = True, and 0 unsafe in @rattle_dsp_proofs//linalg_hpc/sundials & dsp_core..."
+if grep -rnE '^\s*axiom\b|\bunproved\b|proved\s*=\s*False' src proofs BUILD.bazel "$RATTLE_DSP/proofs/dsp_core" "$RATTLE_DSP/proofs/linalg_hpc/sundials"; then
     echo "FAIL: found forbidden axiom / unproved / proved = False"
     exit 1
 fi
-if grep -rn '\bunsafe\b' sundials_kernels/src/; then
-    echo "FAIL: found literal 'unsafe' in sundials_kernels/src/"
+if grep -rn '\bunsafe\b' "$RATTLE_DSP/proofs/linalg_hpc/sundials/src/"; then
+    echo "FAIL: found literal 'unsafe' in @rattle_dsp_proofs//linalg_hpc/sundials/src/"
     exit 1
 fi
 
@@ -46,12 +46,12 @@ if echo "$DUP_OUT" | grep -q "DUPLICATE"; then
     exit 1
 fi
 
-echo "[4/8] Running Bazel formal proofs & unit tests (@rattle_dsp_proofs//dsp_core & //sundials_kernels:all)..."
+echo "[4/8] Running Bazel formal proofs & unit tests (@rattle_dsp_proofs//dsp_core & //linalg_hpc/sundials:all)..."
 bazel test --jobs="$JOBS" \
     --override_module=rattle="$RATTLE_DSP/rattle" \
     --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" \
     --disk_cache="$CACHE" --nocache_test_results \
-    @rattle_dsp_proofs//dsp_core:dsp_core_test //sundials_kernels:all
+    @rattle_dsp_proofs//dsp_core:dsp_core_test @rattle_dsp_proofs//linalg_hpc/sundials:all
 
 echo "[5/8] Building libsundials_rattle.so..."
 bazel build --jobs="$JOBS" \

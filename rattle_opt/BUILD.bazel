@@ -5,8 +5,8 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 rattle_library(
     name = "sundials_bridge",
     deps = [
-        "//sundials_kernels:sundials_kernels",
         "@rattle//library/std",
+        "@rattle_dsp_proofs//linalg_hpc/sundials:sundials_kernels",
     ],
 )
 
